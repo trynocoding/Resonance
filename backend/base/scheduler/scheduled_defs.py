@@ -61,7 +61,7 @@ SCHEDULED_DEFS: dict[str, dict] = {
         "schedule": "工作日 16:00 · 收盘后",
         "purpose": "拉取当日两市成交额,供情绪曲线与量比分位",
         "data_flow": [
-            {"step": "fetch", "text": "akshare 沪深两市成交额(已入库日期跳过,边拉边写)"},
+            {"step": "fetch", "text": "优先交易所成交额，缺失交易日由两市综指成交额补齐"},
             {"step": "write", "text": "market_turnover 表"},
         ],
     },
@@ -82,6 +82,15 @@ SCHEDULED_DEFS: dict[str, dict] = {
         "data_flow": [
             {"step": "fetch", "text": "akshare 两市融资余额 / 净融资买入"},
             {"step": "write", "text": "margin_trading 表"},
+        ],
+    },
+    "reconcile_disclosures": {
+        "label": "次日披露补拉",
+        "schedule": "交易日 10:05",
+        "purpose": "补齐上一交易日延迟发布的 ETF 份额和融资余额",
+        "data_flow": [
+            {"step": "fetch", "text": "补拉上一交易日份额、成交额与融资余额"},
+            {"step": "write", "text": "更新份额变动、市场成交额和融资余额"},
         ],
     },
     "sync_calendar": {

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from base.config import ETFS, MANUAL_REFRESH_DAYS, REFRESH_MIN_INTERVAL_SEC, SENTIMENT_BACKFILL_DAYS, SHARE_WINDOW
 from base.fetch.calendar import fetch_trade_dates
 from base.fetch.kline import fetch_index_kline, fetch_kline
-from base.fetch.sentiment import fetch_margin_series, fetch_market_turnover
+from base.fetch.sentiment import fetch_margin_series, fetch_market_turnover, fetch_turnover_range
 from base.fetch.shares import calc_share_delta
 from base.scheduler import state
 from base.scheduler.etf_daily_jobs import job_backfill_etf_daily
@@ -20,12 +20,12 @@ from base.store.calendar_repo import (
     get_calendar_count,
     get_last_trading_day,
     get_range,
+    get_trade_days,
     reload_cache,
     upsert_trade_dates,
 )
 from base.store.daily_repo import (
     get_shares_by_date,
-    shares_complete_for,
     update_share_data,
     upsert_daily,
 )
@@ -67,22 +67,25 @@ def task_daily_analysis() -> dict:
     return {"count": count, "date": latest_date}
 
 
-def task_fetch_shares() -> dict:
+def task_fetch_shares(target_date: str | None = None) -> dict:
     """拉取份额数据, 返回实际落库的份额日期。
 
     份额 T+1 发布: 目标日未发布时自动回溯到最近已发布日, 返回的
     shares_date 即实际数据日期; 与 target 不一致说明数据源尚未发布。
     """
     print("[SCHEDULER] fetching share data...")
-    target = get_last_trading_day(datetime.now().strftime("%Y-%m-%d"))
-    if shares_complete_for(target):
-        state._share_delta_cache = {code: {"date": target, **info} for code, info in get_shares_by_date(target).items()}
+    target = target_date or get_last_trading_day(datetime.now().strftime("%Y-%m-%d"))
+    existing = get_shares_by_date(target)
+    if all(code in existing and existing[code]["delta_pct"] is not None for code in ETFS):
+        state._share_delta_cache = {code: {"date": target, **info} for code, info in existing.items()}
         print(f"[SCHEDULER] shares already fresh for {target}, skipped network")
         return {"status": "fresh", "shares_date": target}
-    today = datetime.now().strftime("%Y-%m-%d")
-    deltas = calc_share_delta(today)
+    deltas = calc_share_delta(target)
     if deltas:
         shares_date = next(iter(deltas.values()))["date"]
+        if target_date and shares_date != target:
+            print(f"[SCHEDULER] shares for {target} are still pending (source date {shares_date})")
+            return {"status": "pending", "shares_date": shares_date}
         state._share_delta_cache = deltas
         # 双基准取强: 加载各 code 前10日份额序列(持续吸筹放大)
         window_by_code: dict[str, list[float]] = {}
@@ -90,7 +93,8 @@ def task_fetch_shares() -> dict:
             from base.store.daily_repo import get_by_code
 
             rows = get_by_code(code)
-            hist = [r["shares_yi"] for r in rows if r.get("shares_yi") is not None][:SHARE_WINDOW]
+            hist = [r["shares_yi"] for r in rows if r["date"] < shares_date and r.get("shares_yi") is not None]
+            hist = hist[:SHARE_WINDOW]
             window_by_code[code] = hist
         for code, info in deltas.items():
             update_share_data(
@@ -105,7 +109,7 @@ def task_fetch_shares() -> dict:
             )
         print(f"[SCHEDULER] shares updated for {len(deltas)} ETFs (date {shares_date})")
         return {"status": "updated", "shares_date": shares_date}
-    print(f"[SCHEDULER] shares fetch failed: no data within lookback for {today}")
+    print(f"[SCHEDULER] shares fetch failed: no data within lookback for {target}")
     return {"status": "empty", "shares_date": None}
 
 
@@ -154,8 +158,8 @@ def task_cleanup() -> None:
         print(f"[SCHEDULER] cleaned {deleted} old realtime records")
 
 
-def task_fetch_sentiment(backfill: bool = False) -> dict:
-    now = datetime.now()
+def task_fetch_sentiment(backfill: bool = False, *, end_date: str | None = None) -> dict:
+    now = datetime.fromisoformat(end_date) if end_date else datetime.now()
     if backfill:
         cal_days = int(SENTIMENT_BACKFILL_DAYS * 1.5)
     else:
@@ -168,6 +172,12 @@ def task_fetch_sentiment(backfill: bool = False) -> dict:
     skip_dates = {r["date"] for r in get_turnover_series()} if not backfill else set()
     # 边拉边写: 每拉到一天立即入库
     turnover = fetch_market_turnover(start, end, skip_dates=skip_dates, on_row=lambda row: upsert_turnover([row]))
+    missing = set(get_trade_days(start, end)) - skip_dates - {row["date"] for row in turnover}
+    if missing:
+        fallback = [row for row in fetch_turnover_range(min(missing), max(missing)) if row["date"] in missing]
+        if fallback:
+            upsert_turnover(fallback)
+            turnover.extend(fallback)
     if turnover:
         print(f"[SCHEDULER] turnover upserted: {len(turnover)} days")
 
@@ -180,6 +190,14 @@ def task_fetch_sentiment(backfill: bool = False) -> dict:
         print("[SCHEDULER] no sentiment data fetched")
 
     return {"turnover": len(turnover), "margin": len(margin), "start": start, "end": end}
+
+
+def task_reconcile_disclosures() -> None:
+    """次日上午补齐上一交易日的 T+1 份额及融资，避开当日盘中数据。"""
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    target = get_last_trading_day(yesterday)
+    task_fetch_shares(target_date=target)
+    task_fetch_sentiment(end_date=target)
 
 
 def task_sync_calendar() -> dict:

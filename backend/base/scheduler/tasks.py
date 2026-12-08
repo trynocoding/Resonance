@@ -19,6 +19,8 @@ from base.config import (
     CALENDAR_SYNC_DOW,
     CALENDAR_SYNC_HOUR,
     CALENDAR_SYNC_MIN,
+    DISCLOSURE_RETRY_HOUR,
+    DISCLOSURE_RETRY_MIN,
     REALTIME_INTERVAL_SEC,
     SENTIMENT_FETCH_HOUR,
     SENTIMENT_FETCH_MIN,
@@ -31,6 +33,7 @@ from base.scheduler.daily_tasks import (
     task_daily_analysis,
     task_fetch_sentiment,
     task_fetch_shares,
+    task_reconcile_disclosures,
     task_sync_calendar,
 )
 from base.scheduler.intraday_tasks import (
@@ -138,6 +141,12 @@ def start_scheduler() -> None:
         _to_thread(trading_day_guard(task_fetch_sentiment)),
         CronTrigger(hour=SENTIMENT_FETCH_NIGHT_HOUR, minute=SENTIMENT_FETCH_NIGHT_MIN, day_of_week="mon-fri"),
         id="fetch_sentiment_night",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _to_thread(trading_day_guard(task_reconcile_disclosures)),
+        CronTrigger(hour=DISCLOSURE_RETRY_HOUR, minute=DISCLOSURE_RETRY_MIN, day_of_week="mon-fri"),
+        id="reconcile_disclosures",
         replace_existing=True,
     )
     scheduler.add_job(
